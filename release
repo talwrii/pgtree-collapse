@@ -3,6 +3,16 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+# SSH ControlMaster setup - reuse single connection for all git operations
+SSH_CONTROL_PATH="/tmp/ssh-release-$$-%r@%h:%p"
+export GIT_SSH_COMMAND="ssh -o ControlMaster=auto -o ControlPath=$SSH_CONTROL_PATH -o ControlPersist=60"
+
+cleanup() {
+    # Close the control socket if it exists
+    ssh -o ControlPath="$SSH_CONTROL_PATH" -O exit git@github.com 2>/dev/null || true
+}
+trap cleanup EXIT
+
 # Fail if there are any modified files (but allow untracked files)
 if ! git diff-index --quiet HEAD --; then
     echo "Error: You have uncommitted changes to tracked files"
