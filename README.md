@@ -11,6 +11,8 @@ This is not directly related to pgtree (other being a similar idea) and contains
 * Can kill process
 * Can kill process trees
 * Copy pids by clicking on them
+* Interactively search through processes
+
 
 ## Usage
 
