@@ -2,10 +2,12 @@
 """
 Interactive process tree viewer.
 
-Usage: pgtree-collapse <pattern>
+Usage: pgtree-tui <pattern>
+       pgtree-tui --restore
 
-Example: pgtree-collapse claude
-         pgtree-collapse 'python.*server'
+Example: pgtree-tui claude
+         pgtree-tui 'python.*server'
+         pgtree-tui --restore   # Restore last search with all filters
 
 Finds processes matching pattern in cmdline, then shows their
 ancestors and descendants as a collapsible tree.
@@ -22,8 +24,13 @@ Controls:
     f             - focus selected node
     e             - expand all
     c             - collapse all
+    v             - cycle view: Expanded → Paths → Collapsed
+    p             - prune (hide) selected PID and descendants
+    P             - restore all pruned PIDs
+    s             - search (AND with current filters)
+    S             - clear search filters
     k             - kill selected process (SIGTERM)
-    K             - kill process tree (pkill -P)
+    K             - kill process tree
     m             - toggle mouse (for text selection)
     r             - refresh
     q             - quit
@@ -38,6 +45,28 @@ import subprocess
 import curses
 from dataclasses import dataclass, field
 from typing import Optional
+from pathlib import Path
+
+LAST_QUERY_FILE = Path.home() / '.pgtree-tui-last-query'
+
+
+def save_patterns(patterns: list[str]):
+    """Save patterns to file for --restore."""
+    try:
+        LAST_QUERY_FILE.write_text('\n'.join(patterns))
+    except:
+        pass
+
+
+def load_patterns() -> list[str]:
+    """Load patterns from file."""
+    try:
+        if LAST_QUERY_FILE.exists():
+            patterns = [p for p in LAST_QUERY_FILE.read_text().strip().split('\n') if p]
+            return patterns if patterns else []
+    except:
+        pass
+    return []
 
 
 def copy_to_clipboard(text: str):
@@ -70,13 +99,16 @@ def read_proc_info(pid: int) -> Optional[tuple[int, str, str]]:
             return None
         ppid = int(match.group(3))
         comm = match.group(2)
+
         try:
             with open(f'/proc/{pid}/cmdline', 'r') as f:
                 cmdline = f.read().replace('\0', ' ').strip()
         except:
             cmdline = f"[{comm}]"
+
         if not cmdline:
             cmdline = f"[{comm}]"
+
         return ppid, comm, cmdline
     except (FileNotFoundError, PermissionError, ProcessLookupError):
         return None
@@ -85,6 +117,7 @@ def read_proc_info(pid: int) -> Optional[tuple[int, str, str]]:
 def get_all_processes() -> dict[int, Process]:
     """Scan /proc and return dict of pid -> Process."""
     procs = {}
+
     for entry in os.listdir('/proc'):
         if not entry.isdigit():
             continue
@@ -93,17 +126,21 @@ def get_all_processes() -> dict[int, Process]:
         if info:
             ppid, comm, cmdline = info
             procs[pid] = Process(pid=pid, ppid=ppid, comm=comm, cmdline=cmdline)
+
     return procs
 
 
-def find_matching_pids(procs: dict[int, Process], pattern: str) -> set[int]:
-    """Find PIDs where cmdline matches pattern."""
-    regex = re.compile(pattern, re.IGNORECASE)
+def find_matching_pids(procs: dict[int, Process], patterns: list[str]) -> set[int]:
+    """Find PIDs where cmdline matches ALL patterns (AND)."""
+    regexes = [re.compile(p, re.IGNORECASE) for p in patterns]
     matched = set()
+
     for pid, proc in procs.items():
-        if regex.search(proc.cmdline) or regex.search(proc.comm):
+        text = proc.cmdline + " " + proc.comm
+        if all(r.search(text) for r in regexes):
             matched.add(pid)
             proc.matched = True
+
     return matched
 
 
@@ -111,6 +148,7 @@ def get_ancestors(procs: dict[int, Process], pid: int) -> set[int]:
     """Get all ancestor PIDs up to init."""
     ancestors = set()
     current = pid
+
     while current in procs and current > 1:
         parent = procs[current].ppid
         if parent in procs and parent not in ancestors:
@@ -118,6 +156,7 @@ def get_ancestors(procs: dict[int, Process], pid: int) -> set[int]:
             current = parent
         else:
             break
+
     return ancestors
 
 
@@ -126,31 +165,41 @@ def get_descendants(procs: dict[int, Process], pid: int) -> set[int]:
     children_of: dict[int, list[int]] = {}
     for p in procs.values():
         children_of.setdefault(p.ppid, []).append(p.pid)
+
     descendants = set()
     stack = children_of.get(pid, []).copy()
+
     while stack:
         child = stack.pop()
         if child not in descendants:
             descendants.add(child)
             stack.extend(children_of.get(child, []))
+
     return descendants
 
 
 def build_tree(procs: dict[int, Process], relevant_pids: set[int]) -> Optional[Process]:
     """Build tree structure from relevant PIDs. Returns root."""
     relevant = {pid: procs[pid] for pid in relevant_pids if pid in procs}
+
     if not relevant:
         return None
+
     for proc in relevant.values():
         proc.children = []
+
     for pid, proc in relevant.items():
         if proc.ppid in relevant:
             relevant[proc.ppid].children.append(proc)
+
     for proc in relevant.values():
         proc.children.sort(key=lambda p: p.pid)
+
     roots = [p for p in relevant.values() if p.ppid not in relevant]
+
     if not roots:
         return None
+
     if len(roots) == 1:
         return roots[0]
     else:
@@ -159,24 +208,35 @@ def build_tree(procs: dict[int, Process], relevant_pids: set[int]) -> Optional[P
         return fake_root
 
 
-def flatten_tree(node: Process, depth: int = 0) -> list[tuple[int, Process]]:
-    """Flatten tree into list of (depth, process) for display."""
+def flatten_tree(node: Process, depth: int = 0, excluded_pids: set[int] = None) -> list[tuple[int, Process]]:
+    """Flatten tree into list of (depth, process) for display, skipping excluded PIDs."""
+    if excluded_pids is None:
+        excluded_pids = set()
+    
+    if node.pid in excluded_pids:
+        return []
+    
     result = [(depth, node)]
+
     if node.expanded:
         for child in node.children:
-            result.extend(flatten_tree(child, depth + 1))
+            result.extend(flatten_tree(child, depth + 1, excluded_pids))
+
     return result
 
 
 class TreeUI:
-    def __init__(self, stdscr, root: Process, pattern: str):
+    def __init__(self, stdscr, root: Process, patterns: list[str]):
         self.stdscr = stdscr
         self.root = root
-        self.pattern = pattern
+        self.patterns = patterns
+        self.excluded_pids = set()  # Session-only PID exclusions
         self.selected = 0
         self.scroll = 0
         self.mouse_enabled = True
         self.flash_message = None
+        self.view_mode = 0  # 0=expanded, 1=paths only, 2=collapsed
+        self.view_mode_names = ['Expanded', 'Paths', 'Collapsed']
         self.setup_colors()
 
     def setup_colors(self):
@@ -193,22 +253,28 @@ class TreeUI:
     def draw(self) -> list[tuple[int, Process]]:
         self.stdscr.clear()
         h, w = self.stdscr.getmaxyx()
-        visible = flatten_tree(self.root)
+
+        visible = flatten_tree(self.root, excluded_pids=self.excluded_pids)
+        pruned_count = len(self.excluded_pids)
 
         # Header
         if self.flash_message:
             header = f" {self.flash_message} "
             self.flash_message = None  # Clear after showing
         else:
-            header = f" proctree: /{self.pattern}/ ({len(visible)} nodes) "
+            pattern_str = ' && '.join(f'/{p}/' for p in self.patterns)
+            pruned_str = f" (-{pruned_count} pruned)" if pruned_count else ""
+            header = f" pgtree-tui: {pattern_str} ({len(visible)} nodes{pruned_str}) "
         self.stdscr.addstr(0, 0, header.ljust(w-1)[:w-1], curses.color_pair(5))
 
         # Buttons row
         btn_y = 1
-        self.stdscr.addstr(btn_y, 1, " [E]xpand All ", curses.color_pair(6))
-        self.stdscr.addstr(btn_y, 17, " [C]ollapse All ", curses.color_pair(6))
-        self.stdscr.addstr(btn_y, 35, " [F]ocus ", curses.color_pair(6))
-        self.stdscr.addstr(btn_y, 46, " [R]efresh ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 1, " [E]xpand ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 12, " [C]ollapse ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 25, " [F]ocus ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 35, " [V]iew ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 44, " [S]earch ", curses.color_pair(6))
+        self.stdscr.addstr(btn_y, 55, " [R]efresh ", curses.color_pair(6))
 
         # Tree area
         tree_start = 2
@@ -222,6 +288,7 @@ class TreeUI:
         for i, (depth, proc) in enumerate(visible):
             if i < self.scroll:
                 continue
+
             screen_y = tree_start + (i - self.scroll)
             if screen_y >= h - 1:
                 break
@@ -234,7 +301,6 @@ class TreeUI:
 
             max_cmd = w - len(indent) - len(icon) - 12
             cmd = proc.cmdline[:max_cmd] + "…" if len(proc.cmdline) > max_cmd else proc.cmdline
-
             line = f"{indent}{icon}{proc.pid:>6} {cmd}"
             line = line[:w-1].ljust(w-1)
 
@@ -254,24 +320,61 @@ class TreeUI:
 
         # Footer
         mouse_status = "Mouse:ON" if self.mouse_enabled else "Mouse:OFF"
-        footer = f" {mouse_status} | k:Kill | K:Kill tree | e/c/f/r/q "
+        view_status = f"View:{self.view_mode_names[self.view_mode]}"
+        footer = f" {mouse_status} | {view_status} | k:Kill | K:Tree | p:Prune | P:Restore | q:Quit "
         self.stdscr.addstr(h-1, 0, footer.ljust(w-1)[:w-1], curses.color_pair(5))
 
         self.stdscr.refresh()
         return visible
+
+    def prompt_search(self) -> Optional[str]:
+        """Show search prompt at bottom, return entered text or None if cancelled."""
+        h, w = self.stdscr.getmaxyx()
+        
+        # Show prompt
+        prompt = " Search (AND): "
+        self.stdscr.addstr(h-1, 0, prompt.ljust(w-1)[:w-1], curses.color_pair(6))
+        self.stdscr.refresh()
+        
+        # Enable cursor and echo
+        curses.curs_set(1)
+        curses.echo()
+        
+        # Disable mouse temporarily
+        was_mouse_enabled = self.mouse_enabled
+        if was_mouse_enabled:
+            self.set_mouse(False)
+        
+        try:
+            # Get input
+            self.stdscr.move(h-1, len(prompt))
+            input_bytes = self.stdscr.getstr(h-1, len(prompt), w - len(prompt) - 2)
+            result = input_bytes.decode('utf-8').strip()
+            return result if result else None
+        except:
+            return None
+        finally:
+            curses.noecho()
+            curses.curs_set(0)
+            if was_mouse_enabled:
+                self.set_mouse(True)
 
     def handle_click(self, y: int, x: int, visible: list) -> Optional[str]:
         """Handle mouse click. Returns action or None."""
         h, w = self.stdscr.getmaxyx()
 
         if y == 1:
-            if 1 <= x < 15:
+            if 1 <= x < 11:
                 return 'expand_all'
-            elif 17 <= x < 33:
+            elif 12 <= x < 24:
                 return 'collapse_all'
-            elif 35 <= x < 44:
+            elif 25 <= x < 34:
                 return 'focus'
-            elif 46 <= x < 57:
+            elif 35 <= x < 43:
+                return 'view'
+            elif 44 <= x < 54:
+                return 'search'
+            elif 55 <= x < 66:
                 return 'refresh'
 
         tree_start = 2
@@ -281,24 +384,17 @@ class TreeUI:
             self.selected = tree_idx
             depth, proc = visible[tree_idx]
             
-            # Calculate regions:
-            # indent: 0 to depth*2
-            # icon:   depth*2 to depth*2+2
-            # pid:    depth*2+2 to depth*2+8 (6 chars)
             icon_start = depth * 2
             icon_end = icon_start + 2
             pid_start = icon_end
             pid_end = pid_start + 6
             
             if icon_start <= x < icon_end and proc.children:
-                # Clicked on icon - toggle
                 proc.expanded = not proc.expanded
             elif pid_start <= x < pid_end:
-                # Clicked on PID - copy
                 copy_to_clipboard(str(proc.pid))
                 self.flash_message = f"Copied PID {proc.pid}"
             else:
-                # Clicked elsewhere - focus
                 self.focus_node(proc)
 
         return None
@@ -318,21 +414,44 @@ class TreeUI:
 
     def focus_node(self, target: Process):
         """Collapse all, then expand ancestors + target's children."""
-        # First collapse everything
         self.collapse_all()
-        
-        # Find path from root to target
         path = self._find_path_to(self.root, target)
-        
-        # Expand everything along the path
         for node in path:
             node.expanded = True
-        
-        # Target is expanded (to show its children), children are collapsed
         target.expanded = True
 
+    def apply_view_mode(self):
+        """Apply current view mode."""
+        if self.view_mode == 0:
+            self.expand_all()
+        elif self.view_mode == 1:
+            self.show_paths_only()
+        else:
+            self.collapse_all()
+
+    def show_paths_only(self):
+        """Expand only paths to matched processes, collapse everything else."""
+        # First collapse all
+        self.collapse_all()
+        
+        # Find all matched processes and expand paths to them
+        matched = self._find_matched(self.root)
+        for proc in matched:
+            path = self._find_path_to(self.root, proc)
+            for node in path:
+                node.expanded = True
+
+    def _find_matched(self, node: Process) -> list[Process]:
+        """Find all matched processes in tree."""
+        result = []
+        if node.matched:
+            result.append(node)
+        for child in node.children:
+            result.extend(self._find_matched(child))
+        return result
+
     def _find_path_to(self, current: Process, target: Process, path: list = None) -> list[Process]:
-        """Find path from current node to target. Returns list of nodes or empty if not found."""
+        """Find path from current node to target."""
         if path is None:
             path = []
         
@@ -349,7 +468,7 @@ class TreeUI:
         return []
 
     def kill_process(self, proc: Process) -> bool:
-        """Kill a single process with SIGTERM. Returns True on success."""
+        """Kill a single process with SIGTERM."""
         if proc.pid <= 1:
             self.flash_message = "Cannot kill PID 0 or 1"
             return False
@@ -365,19 +484,17 @@ class TreeUI:
             return False
 
     def kill_tree(self, proc: Process) -> bool:
-        """Kill process and all descendants using pkill -P recursively."""
+        """Kill process and all descendants."""
         if proc.pid <= 1:
             self.flash_message = "Cannot kill PID 0 or 1"
             return False
         
-        # Collect all PIDs to kill (children first, then parent)
         pids_to_kill = []
         self._collect_pids(proc, pids_to_kill)
         
         killed = 0
         failed = 0
         
-        # Kill in reverse order (deepest children first)
         for pid in reversed(pids_to_kill):
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -434,19 +551,51 @@ class TreeUI:
                         proc.expanded = not proc.expanded
             elif key == ord('e') or key == ord('E'):
                 self.expand_all()
+                self.view_mode = 0
             elif key == ord('c') or key == ord('C'):
                 self.collapse_all()
+                self.view_mode = 2
             elif key == ord('f') or key == ord('F'):
                 if 0 <= self.selected < len(visible):
                     _, proc = visible[self.selected]
                     self.focus_node(proc)
+            elif key == ord('s'):
+                # Add search filter
+                new_pattern = self.prompt_search()
+                if new_pattern:
+                    self.patterns.append(new_pattern)
+                    save_patterns(self.patterns)
+                    return 'search'  # Signal to rebuild tree with new patterns
+            elif key == ord('S'):
+                # Clear all but first pattern
+                if len(self.patterns) > 1:
+                    self.patterns[:] = self.patterns[:1]
+                    save_patterns(self.patterns)
+                    return 'search'
+            elif key == ord('v'):
+                # Cycle view mode
+                self.view_mode = (self.view_mode + 1) % 3
+                self.apply_view_mode()
+                self.flash_message = f"View: {self.view_mode_names[self.view_mode]}"
+            elif key == ord('p'):
+                # Prune selected node by PID
+                if 0 <= self.selected < len(visible):
+                    _, proc = visible[self.selected]
+                    if proc.pid > 0:
+                        self.excluded_pids.add(proc.pid)
+                        self.flash_message = f"Pruned PID {proc.pid}"
+                        if self.selected > 0:
+                            self.selected -= 1
+            elif key == ord('P'):
+                # Clear all pruned PIDs
+                count = len(self.excluded_pids)
+                self.excluded_pids.clear()
+                self.flash_message = f"Restored {count} pruned PIDs"
             elif key == ord('k'):
-                # Kill single process
                 if 0 <= self.selected < len(visible):
                     _, proc = visible[self.selected]
                     self.kill_process(proc)
             elif key == ord('K'):
-                # Kill process tree
                 if 0 <= self.selected < len(visible):
                     _, proc = visible[self.selected]
                     self.kill_tree(proc)
@@ -461,12 +610,24 @@ class TreeUI:
                         action = self.handle_click(my, mx, visible)
                         if action == 'expand_all':
                             self.expand_all()
+                            self.view_mode = 0
                         elif action == 'collapse_all':
                             self.collapse_all()
+                            self.view_mode = 2
                         elif action == 'focus':
                             if 0 <= self.selected < len(visible):
                                 _, proc = visible[self.selected]
                                 self.focus_node(proc)
+                        elif action == 'view':
+                            self.view_mode = (self.view_mode + 1) % 3
+                            self.apply_view_mode()
+                            self.flash_message = f"View: {self.view_mode_names[self.view_mode]}"
+                        elif action == 'search':
+                            new_pattern = self.prompt_search()
+                            if new_pattern:
+                                self.patterns.append(new_pattern)
+                                save_patterns(self.patterns)
+                                return 'search'
                         elif action == 'refresh':
                             return 'refresh'
                 except:
@@ -476,18 +637,25 @@ class TreeUI:
         return 'quit'
 
 
-def main(stdscr, pattern: str):
+def main(stdscr, patterns: list[str]):
     while True:
         procs = get_all_processes()
-        matched_pids = find_matching_pids(procs, pattern)
+        matched_pids = find_matching_pids(procs, patterns)
 
         if not matched_pids:
             stdscr.clear()
-            stdscr.addstr(0, 0, f"No processes matching '{pattern}' found. Press q to quit.")
+            pattern_str = ' && '.join(patterns)
+            stdscr.addstr(0, 0, f"No processes matching '{pattern_str}' found. Press q to quit, S to clear filters.")
             stdscr.refresh()
-            while stdscr.getch() != ord('q'):
-                pass
-            return
+            while True:
+                key = stdscr.getch()
+                if key == ord('q'):
+                    save_patterns(patterns)
+                    return
+                elif key == ord('S') and len(patterns) > 1:
+                    patterns[:] = patterns[:1]
+                    break
+            continue
 
         relevant = set(matched_pids)
         for pid in matched_pids:
@@ -501,13 +669,16 @@ def main(stdscr, pattern: str):
             stdscr.refresh()
             while stdscr.getch() != ord('q'):
                 pass
+            save_patterns(patterns)
             return
 
-        ui = TreeUI(stdscr, root, pattern)
+        ui = TreeUI(stdscr, root, patterns)
         result = ui.run()
 
-        if result != 'refresh':
+        if result == 'quit':
+            save_patterns(patterns)
             break
+        # 'refresh' or 'search' continues the loop
 
 
 def cli():
@@ -515,8 +686,17 @@ def cli():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
-    pattern = sys.argv[1]
-    curses.wrapper(lambda stdscr: main(stdscr, pattern))
+    
+    if sys.argv[1] == '--restore':
+        patterns = load_patterns()
+        if not patterns:
+            print("No saved query to restore. Use: pgtree-tui <pattern>")
+            sys.exit(1)
+        print(f"Restoring: {' && '.join(patterns)}")
+    else:
+        patterns = [sys.argv[1]]
+    
+    curses.wrapper(lambda stdscr: main(stdscr, patterns))
 
 
 if __name__ == "__main__":
